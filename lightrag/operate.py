@@ -1712,6 +1712,33 @@ async def _parse_extract_row(
     )
 
 
+def _align_edge_to_held(
+    held_keys: set[tuple[str, str]],
+    edge_key: tuple[str, str],
+    records: list[dict],
+) -> tuple[tuple[str, str], list[dict]]:
+    """Return ``edge_key`` and ``records`` as an earlier pass holds the relation.
+
+    Relations are undirected, so a later pass that names a held relation with
+    its endpoints swapped names the same relation. When ``held_keys`` has only
+    the reversed key, that key is returned with copies of ``records`` whose
+    ``src_id`` / ``tgt_id`` follow it, so a key always equals its records'
+    endpoints. Otherwise both arguments are returned unchanged.
+
+    ``held_keys`` must be the keys held BEFORE the pass being folded in: two
+    directions first emitted by one pass are both kept, as they are for the
+    initial extraction, so passing the live dict would drop one of them.
+    """
+    if edge_key not in held_keys:
+        held_key = (edge_key[1], edge_key[0])
+        if held_key in held_keys:
+            return held_key, [
+                {**record, "src_id": held_key[0], "tgt_id": held_key[1]}
+                for record in records
+            ]
+    return edge_key, records
+
+
 def _merge_chunk_records(
     nodes: dict[str, list[dict]],
     edges: dict[tuple[str, str], list[dict]],
@@ -1721,12 +1748,16 @@ def _merge_chunk_records(
     """Fold one row's records into a chunk's records.
 
     Same rule as ``extract_entities`` uses for gleaning: for a name already
-    present, the version with the longer description wins.
+    present, the version with the longer description wins. A relation matches
+    in either direction, but only against the rows folded in before this one.
     """
+    held_edge_keys = set(edges)
     for target, incoming in ((nodes, new_nodes), (edges, new_edges)):
         for key, records in incoming.items():
             if not records:
                 continue
+            if target is edges:
+                key, records = _align_edge_to_held(held_edge_keys, key, records)
             existing = target.get(key)
             if not existing:
                 target[key] = list(records)
@@ -2168,6 +2199,21 @@ def _surviving_chunk_file_paths(
     return limited
 
 
+def _rebuild_record_chunk_ids(
+    chunk_ids: list[str], limited_chunk_ids: list[str], limit_method: str
+) -> list[str]:
+    """Chunks whose records a rebuild reads, matching the insert merge.
+
+    Under KEEP the merge drops records of chunks past the cap, so only the
+    capped list counts. Under FIFO the cap trims ``source_id`` alone and every
+    chunk's records stay, so a rebuild from the capped list would drop the
+    facts and weight of surviving chunks outside the window.
+    """
+    if limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP:
+        return limited_chunk_ids
+    return chunk_ids
+
+
 async def _rebuild_single_entity(
     knowledge_graph_inst: BaseGraphStorage,
     entities_vdb: BaseVectorStorage,
@@ -2282,9 +2328,13 @@ async def _rebuild_single_entity(
         identifier=f"`{entity_name}`",
     )
 
-    # Collect all entity data from relevant (limited) chunks
+    # Collect entity data from the chunks the insert merge reads it from:
+    # _merge_nodes_then_upsert keeps only the capped chunks' records under KEEP
+    # and every chunk's records under FIFO, where the cap trims source_id only.
     all_entity_data = []
-    for chunk_id in limited_chunk_ids:
+    for chunk_id in _rebuild_record_chunk_ids(
+        normalized_chunk_ids, limited_chunk_ids, limit_method
+    ):
         if chunk_id in chunk_entities and entity_name in chunk_entities[chunk_id]:
             all_entity_data.extend(chunk_entities[chunk_id][entity_name])
 
@@ -2521,9 +2571,13 @@ async def _rebuild_single_relationship(
     # directions); each chunk contributes weight once, keeping its first record's
     # weight -- the same rule _merge_edges_then_upsert applies on insert, so a
     # rebuild does not re-inflate a weight the insert counted once.
+    # The chunks are those _merge_edges_then_upsert reads records from (see
+    # _rebuild_record_chunk_ids).
     all_relationship_data = []
     weight_by_chunk: dict[str, float] = {}
-    for chunk_id in limited_chunk_ids:
+    for chunk_id in _rebuild_record_chunk_ids(
+        normalized_chunk_ids, limited_chunk_ids, limit_method
+    ):
         if chunk_id in chunk_relationships:
             # Check both (src, tgt) and (tgt, src) since relationships can be bidirectional
             for edge_key in [(src, tgt), (tgt, src)]:
@@ -4929,9 +4983,14 @@ async def extract_entities(
                     maybe_nodes[entity_name] = list(glean_entities)
                 await _cooperative_yield(i, every=8)
 
+            held_edge_keys = set(maybe_edges)
             for i, (edge_key, glean_edge_list) in enumerate(
                 glean_edges.items(), start=1
             ):
+                # A held relation re-emitted with swapped endpoints is the same one.
+                edge_key, glean_edge_list = _align_edge_to_held(
+                    held_edge_keys, edge_key, glean_edge_list
+                )
                 if edge_key in maybe_edges:
                     # Compare description lengths and keep the better one
                     original_desc_len = len(
