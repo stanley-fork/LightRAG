@@ -328,10 +328,14 @@ the context only when one rank group is larger than the limit, such as a hub
 with thousands of leaf neighbours; a "Relation candidate limit hit" log line
 shows when the limit applies, and turning it off restores the full set. The
 limit bounds what the storage returns, not what it reads, and once it applies
-`processing_info.total_relations_found` reports the bounded count. A backend
-without its own `get_ranked_edges_batch` reads the ranks before the relation
-properties instead of alongside them, one more round trip per query; an
-override that ranks inside the storage, as Neo4j's does, removes it.
+`processing_info.total_relations_found` reports the bounded count.
+
+`Neo4JStorage`, `PGTableGraphStorage` and `MemgraphStorage` rank and cut inside
+the storage with their own `get_ranked_edges_batch`, so LightRAG holds at most
+the limit, however many relations a hub has. The other backends use the generic
+default: it holds every edge tuple and degree of the matched entities while it
+ranks them, and reads the ranks before the relation properties instead of
+alongside them, one more round trip per query.
 
 `naive` mode applies the same final check to its text chunks: trailing chunks are
 dropped, and the reference list is rebuilt from the chunks that are kept, until
@@ -750,11 +754,14 @@ The array rank and the dimension are always checked. The row count is checked ag
 | Fewer rows than inputs | `ValueError: Vector count mismatch` |
 | Wrong number of columns | `ValueError: Embedding dimension mismatch` |
 | Flattened (1D) or nested (3D) array | `ValueError: unexpected shape` |
+| Right shape, but a NaN or infinite component | `ValueError: non-finite values` |
 
 The two mismatches that look alike are distinguished deliberately, because their fixes differ:
 
 - **Vector count mismatch** (more rows than inputs) usually means the embedding service split an over-long input internally and returned one vector per segment. Declare the model's real token limit so texts are truncated before the call — `EMBEDDING_TOKEN_LIMIT` on the API server, or `max_token_size` on `@wrap_embedding_func_with_attrs` for a custom function. A provider that legitimately emits several vectors per input needs a dedicated adapter that normalizes its output to one vector per input, with an explicit mapping, before it reaches `EmbeddingFunc`.
 - **Embedding dimension mismatch** (wrong number of columns) means the declared `embedding_dim` does not match the model actually being called, or the endpoint ignored the requested output dimension. Reconcile `EMBEDDING_DIM` / `embedding_dim` with the model. Vectors already stored under the previously declared dimension do not match the corrected one; rebuild them with `lightrag-rebuild-vdb` (see [Switching embedding models](#switching-embedding-models)) unless nothing has been indexed yet.
+
+A result of the right shape must also be finite. One NaN or infinite component fails the call, and with it the indexing batch or the query that made it; nothing is stored or searched with such a vector, because a backend that accepts it can rank the row first for every query.. A storage embeds several documents' chunks in one batch, so every document in that batch ends `failed` with the same message: the `logger.error` names the batch positions and quotes the first 40 characters of the first offending input text, which identifies a document to fix or delete before retrying the others. No more of the text is logged.
 
 Each `ValueError` is accompanied by a `logger.error` carrying the likely cause and the remedy, so the diagnosis stays in the server log even when only the short exception message surfaces.
 
