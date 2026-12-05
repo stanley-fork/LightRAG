@@ -1205,6 +1205,21 @@ export NEO4J_DATABASE="neo4j"  # Required for community edition
 
 LightRAG retries transient `ServiceUnavailable` errors a few times with backoff, but it cannot recover from a database that stays unreachable; the storage call fails after the retries are exhausted.
 
+**One vertex per `entity_id`.** At startup LightRAG creates a uniqueness constraint on `entity_id` for the workspace label (`CREATE CONSTRAINT ... REQUIRE n.entity_id IS UNIQUE`), and the graph reads rely on it. Three consequences:
+
+- The account needs the privilege to create constraints and drop indexes on the database. A workspace created by an older version has a plain index on `entity_id`; the first start with this version drops it and creates the constraint, whose own index serves the same lookups.
+- A workspace that already holds several vertices with one `entity_id` cannot get the constraint, so the instance **refuses to start** (`GraphEntityIdNotUniqueError`) and leaves the workspace as it was. LightRAG's own writes do not produce this state; it comes from writes made outside LightRAG. The message names some of the ids. List them all with the query below, keep one vertex per `entity_id` (move or delete the relationships of the others), then restart.
+
+  ```cypher
+  MATCH (n:`<workspace label>`)
+  WHERE n.entity_id IS NOT NULL
+  WITH n.entity_id AS entity_id, count(*) AS vertices
+  WHERE vertices > 1
+  RETURN entity_id, vertices
+  ```
+
+- Afterwards a write from outside LightRAG that would duplicate an `entity_id` is rejected by Neo4j.
+
 ```python
 from lightrag.utils import setup_logger
 
@@ -1280,6 +1295,8 @@ async def initialize_rag():
     await rag.initialize_storages()
     return rag
 ```
+
+**One vertex per `entity_id`.** As with Neo4j above, LightRAG creates a uniqueness constraint on `entity_id` for the workspace label at startup (`CREATE CONSTRAINT ON (n:<label>) ASSERT n.entity_id IS UNIQUE`), next to the index it already created. A workspace that already holds several vertices with one `entity_id` **refuses to start** (`GraphEntityIdNotUniqueError`) and is left as it was; the query shown for Neo4j lists them, and the way out is the same. Without the constraint, two writers adding one new entity at the same moment could each create it.
 
 #### Using Milvus for Vector Storage
 
