@@ -2592,7 +2592,7 @@ class PostgreSQLDB:
                 )
 
     async def _migrate_field_lengths(self):
-        """Migrate database field lengths: entity_name, source_id, target_id, and file_path"""
+        """Migrate database field lengths: entity_name, source_id, target_id, file_path and the relation tracking id"""
         # Define the field changes needed
         field_migrations = [
             {
@@ -2629,6 +2629,16 @@ class PostgreSQLDB:
                 "old_type": "character varying(256)",
                 "new_type": "TEXT",
                 "description": "file_path to TEXT NULL",
+            },
+            {
+                # A relation tracking key is "<src><SEP><tgt>": two entity names
+                # of up to DEFAULT_ENTITY_NAME_MAX_LENGTH characters each, so
+                # up to 517 characters -- more than the original VARCHAR(512).
+                "table": "LIGHTRAG_RELATION_CHUNKS",
+                "column": "id",
+                "old_type": "character varying(512)",
+                "new_type": "VARCHAR(1024)",
+                "description": "id from 512 to 1024",
             },
         ]
 
@@ -2703,6 +2713,12 @@ class PostgreSQLDB:
                     elif (
                         migration["column"] == "file_path"
                         and current_type == "character varying"
+                    ):
+                        needs_migration = True
+                    elif (
+                        migration["column"] == "id"
+                        and current_length is not None
+                        and current_length < 1024
                     ):
                         needs_migration = True
 
@@ -5434,52 +5450,23 @@ class PGVectorStorage(BaseVectorStorage):
                 if pending_doc.vector is None
             ]
             if docs_to_embed:
-                contents = [
-                    pending_doc.item["content"] for _, pending_doc in docs_to_embed
-                ]
-                batches = [
-                    contents[i : i + self._max_batch_size]
-                    for i in range(0, len(contents), self._max_batch_size)
-                ]
-                logger.info(
-                    f"[{self.workspace}] {self.namespace} flush: embedding "
-                    f"{len(docs_to_embed)} vectors in {len(batches)} batch(es) "
-                    f"(batch_num={self._max_batch_size})"
-                )
+
+                def _store(batch, vectors) -> None:
+                    for (_, pending_doc), embedding in zip(batch, vectors):
+                        pending_doc.vector = embedding
+
                 embedding_start = time.perf_counter()
-                try:
-                    embeddings_list = await asyncio.gather(
-                        *[
-                            self.embedding_func(batch, context="document")
-                            for batch in batches
-                        ]
-                    )
-                except Exception as e:
-                    logger.error(
-                        f"[{self.workspace}] Error embedding pending vector ops "
-                        f"(upserts={len(docs_to_embed)}): {e}"
-                    )
-                    raise
+                await self._embed_pending_batches(
+                    docs_to_embed,
+                    [pending_doc.item["content"] for _, pending_doc in docs_to_embed],
+                    _store,
+                )
                 performance_timing_log(
-                    "[%s] embedding completed in %.4fs docs=%s batches=%s",
+                    "[%s] embedding completed in %.4fs docs=%s",
                     timing_label,
                     time.perf_counter() - embedding_start,
                     len(docs_to_embed),
-                    len(batches),
                 )
-                embeddings = np.concatenate(embeddings_list)
-                # Explicit check: a count mismatch under `python -O` would
-                # silently truncate via zip(), mispairing vectors with docs.
-                if len(embeddings) != len(docs_to_embed):
-                    raise RuntimeError(
-                        f"[{self.workspace}] Embedding count mismatch: "
-                        f"expected {len(docs_to_embed)}, got {len(embeddings)}"
-                    )
-                for i, ((_, pending_doc), embedding) in enumerate(
-                    zip(docs_to_embed, embeddings), start=1
-                ):
-                    pending_doc.vector = embedding
-                    await _cooperative_yield(i)
 
             # --- Build batch tuples ------------------------------------------
             if is_namespace(self.namespace, NameSpace.VECTOR_STORE_CHUNKS):
@@ -10800,7 +10787,7 @@ TABLES = {
     },
     "LIGHTRAG_RELATION_CHUNKS": {
         "ddl": """CREATE TABLE LIGHTRAG_RELATION_CHUNKS (
-                    id VARCHAR(512),
+                    id VARCHAR(1024),
                     workspace VARCHAR(255),
                     chunk_ids JSONB,
                     count INTEGER,
