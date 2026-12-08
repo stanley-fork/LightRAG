@@ -73,6 +73,13 @@ warnings.filterwarnings(
     category=UserWarning,
 )
 
+# Default RAGAS judge model on OpenAI's API. RAGAS sets the judge's temperature
+# to 0.01, which gpt-6-luna accepts only with reasoning disabled, so the default
+# model is sent with reasoning_effort="none" unless EVAL_LLM_REASONING_EFFORT
+# names another effort.
+DEFAULT_EVAL_LLM_MODEL = "gpt-6-luna"
+DEFAULT_EVAL_LLM_REASONING_EFFORT = "none"
+
 # Add parent directory to path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
@@ -168,8 +175,10 @@ class RAGEvaluator:
                         If None, will try to read from environment or use default
 
         Environment Variables:
-            EVAL_LLM_MODEL: LLM model for evaluation (default: gpt-4o-mini)
-            EVAL_EMBEDDING_MODEL: Embedding model for evaluation (default: text-embedding-3-small)
+            EVAL_LLM_MODEL: LLM model for evaluation (default: gpt-6-luna)
+            EVAL_LLM_REASONING_EFFORT: reasoning_effort sent to the evaluation LLM
+                (default: "none" for gpt-6-luna, not sent for other models)
+            EVAL_EMBEDDING_MODEL: Embedding model for evaluation (default: text-embedding-3-large)
             EVAL_LLM_BINDING_API_KEY: API key for LLM (fallback to OPENAI_API_KEY)
             EVAL_LLM_BINDING_HOST: Custom endpoint URL for LLM (optional)
             EVAL_EMBEDDING_BINDING_API_KEY: API key for embeddings (fallback: EVAL_LLM_BINDING_API_KEY -> OPENAI_API_KEY)
@@ -189,6 +198,11 @@ class RAGEvaluator:
                 'pip install "lightrag-hku[evaluation]"'
             ) from _RAGAS_IMPORT_ERROR
 
+        if test_dataset_path is None:
+            test_dataset_path = Path(__file__).parent / "sample_dataset.json"
+        self.test_dataset_path = Path(test_dataset_path)
+        self.test_cases = self._load_test_dataset()
+
         # Configure evaluation LLM (for RAGAS scoring)
         eval_llm_api_key = os.getenv("EVAL_LLM_BINDING_API_KEY") or os.getenv(
             "OPENAI_API_KEY"
@@ -200,7 +214,12 @@ class RAGEvaluator:
                 "or ensure OPENAI_API_KEY is set."
             )
 
-        eval_model = os.getenv("EVAL_LLM_MODEL", "gpt-4o-mini")
+        eval_model = os.getenv("EVAL_LLM_MODEL") or DEFAULT_EVAL_LLM_MODEL
+        eval_reasoning_effort = os.getenv("EVAL_LLM_REASONING_EFFORT") or (
+            DEFAULT_EVAL_LLM_REASONING_EFFORT
+            if eval_model == DEFAULT_EVAL_LLM_MODEL
+            else None
+        )
         eval_llm_base_url = os.getenv("EVAL_LLM_BINDING_HOST")
 
         # Configure evaluation embeddings (for RAGAS scoring)
@@ -230,6 +249,9 @@ class RAGEvaluator:
             "api_key": eval_embedding_api_key,
         }
 
+        if eval_reasoning_effort:
+            llm_kwargs["reasoning_effort"] = eval_reasoning_effort
+
         if eval_llm_base_url:
             llm_kwargs["base_url"] = eval_llm_base_url
 
@@ -257,22 +279,16 @@ class RAGEvaluator:
             )
             self.eval_llm = base_llm
 
-        if test_dataset_path is None:
-            test_dataset_path = Path(__file__).parent / "sample_dataset.json"
-
         if rag_api_url is None:
             rag_api_url = os.getenv("LIGHTRAG_API_URL", "http://localhost:9621")
 
-        self.test_dataset_path = Path(test_dataset_path)
         self.rag_api_url = rag_api_url.rstrip("/")
         self.results_dir = Path(__file__).parent / "results"
         self.results_dir.mkdir(exist_ok=True)
 
-        # Load test dataset
-        self.test_cases = self._load_test_dataset()
-
         # Store configuration values for display
         self.eval_model = eval_model
+        self.eval_reasoning_effort = eval_reasoning_effort
         self.eval_embedding_model = eval_embedding_model
         self.eval_llm_base_url = eval_llm_base_url
         self.eval_embedding_base_url = eval_embedding_base_url
@@ -286,6 +302,8 @@ class RAGEvaluator:
         """Display all evaluation configuration settings"""
         logger.info("Evaluation Models:")
         logger.info("  • LLM Model:            %s", self.eval_model)
+        if self.eval_reasoning_effort:
+            logger.info("  • Reasoning Effort:     %s", self.eval_reasoning_effort)
         logger.info("  • Embedding Model:      %s", self.eval_embedding_model)
 
         # Display LLM endpoint
@@ -324,7 +342,7 @@ class RAGEvaluator:
         logger.info("  • Results Directory:    %s", self.results_dir.name)
 
     def _load_test_dataset(self) -> List[Dict[str, str]]:
-        """Load test cases from JSON file"""
+        """Load test cases and reject IDs that would make comparison ambiguous."""
         if not self.test_dataset_path.exists():
             raise FileNotFoundError(f"Test dataset not found: {self.test_dataset_path}")
 
@@ -332,7 +350,7 @@ class RAGEvaluator:
             data = json.load(f)
 
         test_cases = data.get("test_cases")
-        if not test_cases:
+        if not isinstance(test_cases, list) or not test_cases:
             # An empty or missing (e.g. misspelled) "test_cases" list is a
             # misconfigured dataset: fail here rather than report a run with
             # zero tests as a completed evaluation.
@@ -340,6 +358,33 @@ class RAGEvaluator:
                 f"Test dataset {self.test_dataset_path} has no test cases: "
                 'expected a non-empty "test_cases" list'
             )
+        case_ids: set[str] = set()
+        first_case_without_id = None
+        for index, test_case in enumerate(test_cases, 1):
+            if not isinstance(test_case, dict):
+                raise ValueError(
+                    f"{self.test_dataset_path}: test case {index} is not an object"
+                )
+            case_id = test_case.get("case_id")
+            if case_id is None:
+                if first_case_without_id is None:
+                    first_case_without_id = index
+                continue
+            if not isinstance(case_id, str) or not case_id.strip():
+                raise ValueError(
+                    f"{self.test_dataset_path}: test case {index} has an empty or non-string case_id"
+                )
+            if case_id in case_ids:
+                raise ValueError(
+                    f"{self.test_dataset_path}: test case {index} has duplicate case_id {case_id!r}"
+                )
+            case_ids.add(case_id)
+        if case_ids and first_case_without_id is not None:
+            raise ValueError(
+                f"{self.test_dataset_path}: mixes case_id and non-case_id test cases "
+                f"(test case {first_case_without_id} has no case_id)"
+            )
+
         return test_cases
 
     async def generate_rag_response(
@@ -475,6 +520,7 @@ class RAGEvaluator:
         async with rag_semaphore:
             question = test_case["question"]
             ground_truth = test_case["ground_truth"]
+            case_id = test_case.get("case_id")
 
             # Stage 1: Generate RAG response
             try:
@@ -484,7 +530,7 @@ class RAGEvaluator:
             except Exception as e:
                 logger.error("Error generating response for test %s: %s", idx, str(e))
                 progress_counter["completed"] += 1
-                return {
+                result = {
                     "test_number": idx,
                     "question": question,
                     "error": str(e),
@@ -492,6 +538,9 @@ class RAGEvaluator:
                     "ragas_score": 0,
                     "timestamp": datetime.now().isoformat(),
                 }
+                if case_id is not None:
+                    result["case_id"] = case_id
+                return result
 
             # *** CRITICAL FIX: Use actual retrieved contexts, NOT ground_truth ***
             retrieved_contexts = rag_response["contexts"]
@@ -593,12 +642,14 @@ class RAGEvaluator:
                     # Update progress counter
                     progress_counter["completed"] += 1
 
+                    if case_id is not None:
+                        result["case_id"] = case_id
                     return result
 
                 except Exception as e:
                     logger.error("Error evaluating test %s: %s", idx, str(e))
                     progress_counter["completed"] += 1
-                    return {
+                    result = {
                         "test_number": idx,
                         "question": question,
                         "error": str(e),
@@ -606,6 +657,9 @@ class RAGEvaluator:
                         "ragas_score": 0,
                         "timestamp": datetime.now().isoformat(),
                     }
+                    if case_id is not None:
+                        result["case_id"] = case_id
+                    return result
                 finally:
                     # Force close progress bar to ensure completion
                     if pbar is not None:
