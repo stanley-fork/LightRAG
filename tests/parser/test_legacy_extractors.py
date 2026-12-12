@@ -125,12 +125,35 @@ def _make_multi_sheet_xlsx_bytes() -> bytes:
 
 
 @pytest.mark.offline
-def test_extract_text_xlsx_falls_back_to_formula_text_when_cache_missing():
-    file_bytes = _make_xlsx_bytes(cached_formula_value=None)
+@pytest.mark.parametrize(
+    ("cached_value", "expected", "rewrite"),
+    [
+        # No cached value at all: index the formula text.
+        pytest.param(None, "=SUM(A1:A2)", None, id="uncached"),
+        # Excel caches a formula that evaluates to "" as an empty <v/>: the
+        # cell is empty, not uncomputed, so its formula text is not content.
+        pytest.param("", "", None, id="empty-result"),
+        # A declared dimension that starts past A1 must not shift the cells.
+        pytest.param(
+            "",
+            "",
+            lambda data: _set_dimension(data, "B1:B1"),
+            id="empty-result-dimension-past-a1",
+        ),
+        # Rows and cells without an ``r`` reference follow the one before.
+        pytest.param("", "", lambda data: _drop_cell_refs(data), id="no-refs"),
+    ],
+)
+def test_extract_text_xlsx_falls_back_to_formula_text_when_cache_missing(
+    cached_value, expected, rewrite
+):
+    file_bytes = _make_xlsx_bytes(cached_formula_value=cached_value)
+    if rewrite is not None:
+        file_bytes = rewrite(file_bytes)
 
     text = extract_text(file_bytes, "xlsx")
 
-    assert "=SUM(A1:A2)" in text
+    assert text.splitlines()[1] == f"1\t{expected}"
 
 
 @pytest.mark.offline
@@ -204,6 +227,17 @@ def _set_dimension(file_bytes: bytes, ref: str | None) -> bytes:
             root.remove(dimension)
         else:
             dimension.set("ref", ref)
+
+    return _rewrite_sheet1(file_bytes, rewrite)
+
+
+def _drop_cell_refs(file_bytes: bytes) -> bytes:
+    """Remove every ``<row r>`` and ``<c r>``; both are optional in OOXML."""
+
+    def rewrite(root) -> None:
+        for tag in ("row", "c"):
+            for element in root.iter(f"{{{_NS_URI}}}{tag}"):
+                element.attrib.pop("r", None)
 
     return _rewrite_sheet1(file_bytes, rewrite)
 
@@ -769,14 +803,22 @@ def test_extract_text_docx_reads_rows_and_cells_inside_content_controls():
     def cell(text: str) -> str:
         return f"<w:tc><w:p>{_run(text)}</w:p></w:tc>"
 
-    # Row 2 is a repeating section; row 1's second cell is custom XML.
+    # The repeating section includes a tracked row deletion and insertion; a
+    # deletion inside a cell (Apples: 2 -> 3) keeps its row.
+    edited = (
+        '<w:tc><w:p><w:del w:id="3" w:author="a"><w:r><w:delText>2</w:delText>'
+        f"</w:r></w:del>{_run('3')}</w:p></w:tc>"
+    )
     table = (
         f"<w:tbl {_W_DECL}><w:tblPr/>"
         "<w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid>"
         f'<w:tr>{cell("Item")}<w:customXml w:element="qty">{cell("Qty")}'
         "</w:customXml></w:tr>"
-        f"<w:sdt><w:sdtPr/><w:sdtContent><w:tr>{cell('Apples')}{cell('3')}</w:tr>"
-        f"<w:tr>{cell('Pears')}{cell('5')}</w:tr></w:sdtContent></w:sdt>"
+        f"<w:sdt><w:sdtPr/><w:sdtContent><w:tr>{cell('Apples')}{edited}</w:tr>"
+        '<w:tr><w:trPr><w:del w:id="1" w:author="a"/></w:trPr>'
+        f"{cell('Pears')}{cell('9')}</w:tr>"
+        '<w:tr><w:trPr><w:ins w:id="2" w:author="a"/></w:trPr>'
+        f"{cell('Pears')}{cell('5')}</w:tr></w:sdtContent></w:sdt>"
         "</w:tbl>"
     )
 

@@ -6,8 +6,10 @@ import asyncio
 import json
 import time
 from typing import Any, Dict, List, Literal, Optional
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
 from lightrag.base import QueryParam
+from lightrag.exceptions import QueryDocFilterError
 from lightrag.api.input_limits import count_conversation_input_chars
 from lightrag.api.utils_api import (
     get_combined_auth_dependency,
@@ -174,6 +176,18 @@ class QueryRequest(BaseModel):
         "response chunks — ensuring backward compatibility for existing clients.",
     )
 
+    doc_ids: Optional[List[str]] = Field(
+        default=None,
+        max_length=1000,
+        description=(
+            "Answer from these documents only (ids as in /documents). Supported "
+            "with mode='naive': every chunk and reference comes from them. "
+            "Refused with 400 for other modes, for an unknown or unprocessed "
+            "id, or when the chunk vector storage cannot filter by document. "
+            "A relevance filter, not access control. Omit to search all."
+        ),
+    )
+
     stream: Optional[bool] = Field(
         default=None,
         description="If True, enables streaming output. Defaults to False for /query, True for /query/stream.",
@@ -304,6 +318,10 @@ class ReferenceItem(BaseModel):
         default=None,
         description="List of chunk contents from this file (only present when include_chunk_content=True)",
     )
+    chunk_indices: Optional[List[int]] = Field(
+        default=None,
+        description="Zero-based positions of the content entries in the final query context, aligned with content (only present when include_chunk_content=True)",
+    )
 
 
 class QueryResponse(BaseModel):
@@ -388,6 +406,31 @@ class StreamChunkResponse(BaseModel):
     )
 
 
+def _enrich_references_with_chunks(
+    references: list[dict[str, Any]], chunks: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Attach each reference's chunk contents and their context positions.
+
+    References are ordered by file frequency, chunks by their position in the
+    answering prompt; ``chunk_indices`` keeps that position so a client (the
+    RAGAS evaluator) can restore the prompt order from the grouped contents.
+    """
+    ref_id_to_indices: dict[str, list[int]] = {}
+    for index, chunk in enumerate(chunks):
+        ref_id = chunk.get("reference_id", "")
+        if ref_id and chunk.get("content"):
+            ref_id_to_indices.setdefault(ref_id, []).append(index)
+
+    enriched_references = []
+    for ref in references:
+        ref_copy = ref.copy()
+        if indices := ref_id_to_indices.get(ref.get("reference_id", "")):
+            ref_copy["content"] = [chunks[i]["content"] for i in indices]
+            ref_copy["chunk_indices"] = indices
+        enriched_references.append(ref_copy)
+    return enriched_references
+
+
 def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
     # Fresh router per call. A module-level instance would accumulate
     # duplicate routes when the factory is invoked more than once in the
@@ -425,6 +468,11 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                                                 "items": {"type": "string"},
                                                 "description": "List of chunk contents from this file (only included when include_chunk_content=True)",
                                             },
+                                            "chunk_indices": {
+                                                "type": "array",
+                                                "items": {"type": "integer"},
+                                                "description": "Zero-based positions in the final query context, aligned with content.",
+                                            },
                                         },
                                     },
                                     "description": "Reference list (only included when include_references=True)",
@@ -459,6 +507,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                                         {
                                             "reference_id": "1",
                                             "file_path": "/documents/ai_overview.pdf",
+                                            "chunk_indices": [0, 2],
                                             "content": [
                                                 "Artificial Intelligence (AI) represents a transformative field in computer science focused on creating systems that can perform tasks requiring human-like intelligence. These tasks include learning from experience, understanding natural language, recognizing patterns, and making decisions.",
                                                 "AI systems can be categorized into narrow AI, which is designed for specific tasks, and general AI, which aims to match human cognitive abilities across a wide range of domains.",
@@ -467,6 +516,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                                         {
                                             "reference_id": "2",
                                             "file_path": "/documents/machine_learning.txt",
+                                            "chunk_indices": [1],
                                             "content": [
                                                 "Machine learning is a subset of AI that enables computers to learn and improve from experience without being explicitly programmed. It focuses on the development of algorithms that can access data and use it to learn for themselves."
                                             ],
@@ -645,26 +695,9 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
 
             # Enrich references with chunk content if requested
             if request.include_references and request.include_chunk_content:
-                chunks = data.get("chunks", [])
-                # Create a mapping from reference_id to chunk content
-                ref_id_to_content = {}
-                for chunk in chunks:
-                    ref_id = chunk.get("reference_id", "")
-                    content = chunk.get("content", "")
-                    if ref_id and content:
-                        # Collect chunk content; join later to avoid quadratic string concatenation
-                        ref_id_to_content.setdefault(ref_id, []).append(content)
-
-                # Add content to references
-                enriched_references = []
-                for ref in references:
-                    ref_copy = ref.copy()
-                    ref_id = ref.get("reference_id", "")
-                    if ref_id in ref_id_to_content:
-                        # Keep content as a list of chunks (one file may have multiple chunks)
-                        ref_copy["content"] = ref_id_to_content[ref_id]
-                    enriched_references.append(ref_copy)
-                references = enriched_references
+                references = _enrich_references_with_chunks(
+                    references, data.get("chunks", [])
+                )
 
             # Return response with or without references based on request
             if request.include_references:
@@ -681,6 +714,8 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                     response_time=response_time,
                     llm_generated=llm_generated,
                 )
+        except QueryDocFilterError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
             logger.error(f"Error processing query: {str(e)}", exc_info=True)
             raise internal_server_error(e)
@@ -707,23 +742,9 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
 
             # Enrich references with chunk content if requested
             if include_references and include_chunk_content:
-                data = result.get("data", {})
-                chunks = data.get("chunks", [])
-                ref_id_to_content: dict[str, list[str]] = {}
-                for chunk in chunks:
-                    ref_id = chunk.get("reference_id", "")
-                    content = chunk.get("content", "")
-                    if ref_id and content:
-                        ref_id_to_content.setdefault(ref_id, []).append(content)
-
-                enriched_references = []
-                for ref in references:
-                    ref_copy = ref.copy()
-                    ref_id = ref.get("reference_id", "")
-                    if ref_id in ref_id_to_content:
-                        ref_copy["content"] = ref_id_to_content[ref_id]
-                    enriched_references.append(ref_copy)
-                references = enriched_references
+                references = _enrich_references_with_chunks(
+                    references, result.get("data", {}).get("chunks", [])
+                )
 
             if llm_response.get("is_streaming"):
                 # Streaming: references first, then response chunks
@@ -792,8 +813,8 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                             },
                             "streaming_with_chunk_content": {
                                 "summary": "Streaming mode with chunk content (stream=true, include_chunk_content=true)",
-                                "description": "Multiple NDJSON lines when stream=True, include_references=True, and include_chunk_content=True. First line contains references with content arrays (one file may have multiple chunks), subsequent lines contain response chunks.",
-                                "value": '{"references": [{"reference_id": "1", "file_path": "/documents/ai_overview.pdf", "content": ["Artificial Intelligence (AI) represents a transformative field...", "AI systems can be categorized into narrow AI and general AI..."]}, {"reference_id": "2", "file_path": "/documents/ml_basics.txt", "content": ["Machine learning is a subset of AI that enables computers to learn..."]}]}\n{"response": "Artificial Intelligence (AI) is a branch of computer science"}\n{"response": " that aims to create intelligent machines capable of performing"}\n{"response": " tasks that typically require human intelligence."}',
+                                "description": "Multiple NDJSON lines when stream=True, include_references=True, and include_chunk_content=True. First line contains references with content arrays (one file may have multiple chunks) and their zero-based context positions in chunk_indices, subsequent lines contain response chunks.",
+                                "value": '{"references": [{"reference_id": "1", "file_path": "/documents/ai_overview.pdf", "content": ["Artificial Intelligence (AI) represents a transformative field...", "AI systems can be categorized into narrow AI and general AI..."], "chunk_indices": [0, 2]}, {"reference_id": "2", "file_path": "/documents/ml_basics.txt", "content": ["Machine learning is a subset of AI that enables computers to learn..."], "chunk_indices": [1]}]}\n{"response": "Artificial Intelligence (AI) is a branch of computer science"}\n{"response": " that aims to create intelligent machines capable of performing"}\n{"response": " tasks that typically require human intelligence."}',
                             },
                             "streaming_without_references": {
                                 "summary": "Streaming mode without references (stream=true)",
@@ -1080,8 +1101,14 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                         try:
                             result = await query_task
                         except Exception as e:
-                            message = stream_error_message(
-                                e, "Error in progress-enabled streaming query"
+                            # A caller's doc_ids mistake is safe to show; any
+                            # other failure gets the redacted message.
+                            message = (
+                                str(e)
+                                if isinstance(e, QueryDocFilterError)
+                                else stream_error_message(
+                                    e, "Error in progress-enabled streaming query"
+                                )
                             )
                             yield f"{json.dumps({'error': message})}\n"
                             return
@@ -1134,6 +1161,8 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                         "X-Accel-Buffering": "no",
                     },
                 )
+        except QueryDocFilterError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
             logger.error(f"Error processing streaming query: {str(e)}", exc_info=True)
             raise internal_server_error(e)
@@ -1570,6 +1599,18 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                     data={},
                     metadata={},
                 )
+        except QueryDocFilterError as e:
+            # The shape this endpoint promises for a 400 (see its validation
+            # handler in lightrag_server.py), not FastAPI's {"detail": ...}.
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "status": "failure",
+                    "message": str(e),
+                    "data": {},
+                    "metadata": {},
+                },
+            )
         except Exception as e:
             logger.error(f"Error processing data query: {str(e)}", exc_info=True)
             raise internal_server_error(e)
