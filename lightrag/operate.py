@@ -27,6 +27,7 @@ from lightrag.utils import (
     EmbeddingFunc,
     TokenBudgetError,
     normalize_entity_name,
+    remove_arabic_tatweel,
     remove_exposed_outer_quotes,
     remove_spaces_next_to_chinese,
     remove_quotes_next_to_hangul,
@@ -285,11 +286,11 @@ def _finalize_extracted_identifier(
 
     ``identifier`` must come from ``normalize_entity_name(...,
     final_space_pass=False)``. The passes (the second space pass, the
-    interpunct rule, the Hangul quote rule and, last, the second outer quote
-    pass) run after the cap, never before it: each can make a name shorter
-    (the interpunct rule in bytes), so cutting its output can give two
-    spellings different keys where the cut of the previous rules gave them
-    one, which breaks the merge-only rule of
+    interpunct rule, the Hangul quote rule, the second outer quote pass and,
+    last, the tatweel rule) run after the cap, never before it: each can make
+    a name shorter (the interpunct rule in bytes), so cutting its output can
+    give two spellings different keys where the cut of the previous rules gave
+    them one, which breaks the merge-only rule of
     :func:`normalize_extracted_info`.
     Running them on the capped key keeps the new key a function of the stored
     one.
@@ -297,9 +298,11 @@ def _finalize_extracted_identifier(
     capped = _truncate_entity_identifier(
         identifier, DEFAULT_ENTITY_NAME_MAX_LENGTH, chunk_key, identifier_role
     )
-    return remove_exposed_outer_quotes(
-        remove_quotes_next_to_hangul(
-            replace_araea_with_middle_dot(remove_spaces_next_to_chinese(capped))
+    return remove_arabic_tatweel(
+        remove_exposed_outer_quotes(
+            remove_quotes_next_to_hangul(
+                replace_araea_with_middle_dot(remove_spaces_next_to_chinese(capped))
+            )
         )
     )
 
@@ -4025,6 +4028,35 @@ def collect_kg_merge_candidates(
     return candidate_entities, candidate_relations
 
 
+def collect_chunk_kg_refs(
+    chunk_ids: list[str], chunk_results: list
+) -> dict[str, dict[str, list]]:
+    """Build the ``chunk_kg_refs`` row of every chunk of a merge.
+
+    ``chunk_ids[i]`` is the chunk ``chunk_results[i]`` was extracted from.
+    Each row holds that chunk's candidates under the same rule as
+    :func:`collect_kg_merge_candidates`, so a relation's endpoints are always
+    in its row. A chunk that extracted nothing gets an empty row: a missing
+    row then only ever means data indexed before the forward index existed.
+    An empty ``chunk_results`` (an extraction that returned no results at
+    all) gives every chunk an empty row; any other length mismatch raises.
+    """
+    if not chunk_results:
+        chunk_results = [({}, {})] * len(chunk_ids)
+    if len(chunk_ids) != len(chunk_results):
+        raise ValueError(
+            f"{len(chunk_ids)} chunk ids for {len(chunk_results)} chunk results"
+        )
+    rows: dict[str, dict[str, list]] = {}
+    for chunk_id, result in zip(chunk_ids, chunk_results):
+        entities, relations = collect_kg_merge_candidates([result])
+        rows[chunk_id] = {
+            "entity_names": sorted(entities),
+            "relation_pairs": [list(pair) for pair in sorted(relations)],
+        }
+    return rows
+
+
 async def merge_nodes_and_edges(
     chunk_results: list,
     knowledge_graph_inst: BaseGraphStorage,
@@ -4046,6 +4078,8 @@ async def merge_nodes_and_edges(
     truncation_tally: TokenLimitTruncationTally | None = None,
     truncation_write_ahead: Callable[[TokenLimitTruncationTally], Awaitable[None]]
     | None = None,
+    chunk_ids: list[str] | None = None,
+    chunk_kg_refs_storage: BaseKVStorage | None = None,
 ) -> None:
     """Merge extracted entities/relations into the KG behind write-ahead anchors.
 
@@ -4072,6 +4106,13 @@ async def merge_nodes_and_edges(
         llm_response_cache: LLM response cache
         entity_chunks_storage: Storage tracking full chunk lists per entity
         relation_chunks_storage: Storage tracking full chunk lists per relation
+        chunk_ids: The chunk each ``chunk_results`` entry came from, in order.
+            Required with ``chunk_kg_refs_storage``; a length mismatch raises
+            before any write.
+        chunk_kg_refs_storage: The chunk -> objects forward index. Written in
+            create AND patch mode (unlike the anchors), not flushed here: it
+            is a query candidate list, not recovery evidence. See
+            docs/design/PurgeRecoveryContract.md.
         current_file_number: Current file number for logging
         total_files: Total files for logging
         file_path: File path for logging
@@ -4109,6 +4150,12 @@ async def merge_nodes_and_edges(
         async with pipeline_status_lock:
             if pipeline_status.get("cancellation_requested", False):
                 raise PipelineCancelledException("User cancelled during merge phase")
+
+    chunk_kg_refs = (
+        collect_chunk_kg_refs(chunk_ids or [], chunk_results)
+        if chunk_kg_refs_storage is not None
+        else None
+    )
 
     # Operation-scoped status logger shared by all entity/relation merge tasks
     # of this document: the first history write fetches the shared list once;
@@ -4232,6 +4279,9 @@ async def merge_nodes_and_edges(
         # with the anchors already in place — the safe direction.
         if on_anchors_durable is not None:
             await on_anchors_durable()
+
+    if chunk_kg_refs:
+        await chunk_kg_refs_storage.upsert(chunk_kg_refs)
 
     entity_tasks: list[asyncio.Task] = []
     edge_tasks: list[asyncio.Task] = []
@@ -6912,15 +6962,18 @@ def _fit_kg_context_to_total_budget(
 
 
 async def _attach_content_headings(
-    chunks: list[dict], text_chunks_db: BaseKVStorage | None
+    chunks: list[dict],
+    text_chunks_db: BaseKVStorage | None,
+    *graph_sources: list[dict],
 ) -> None:
     """Backfill the ``content_headings`` field onto chunks in place.
 
-    Vector chunks never carry a ``heading`` field (chunks_vdb does not store it),
-    and the round-robin merge drops the entity/relation headings too. So we look
-    the chunks up by ``chunk_id`` in text_chunks storage and attach the parent
-    heading path. Only chunks that actually have parent headings get the field,
-    so empty paths are omitted from the JSON sent to the LLM.
+    Vector chunks do not carry headings, and the round-robin merge drops them
+    from entity and relation chunks too. When ``graph_sources`` are passed,
+    reuse those already-fetched text rows by ``chunk_id`` (even when a vector
+    hit won the merge for the same ID) and query ``text_chunks_db`` only for
+    missing IDs; a graph row without headings already tells us to omit the
+    field. Without ``graph_sources``, every chunk is fetched from storage.
 
     Each level is char-capped inside ``format_parent_headings`` and the joined
     path is token-budgeted against ``DEFAULT_MAX_SECTION_CONTEXT_TOKENS`` here —
@@ -6932,8 +6985,26 @@ async def _attach_content_headings(
     if not text_chunks_db or not chunks:
         return
     tokenizer = text_chunks_db.global_config.get("tokenizer")
-    chunk_ids = [c.get("chunk_id") for c in chunks]
-    chunk_data_list = await text_chunks_db.get_by_ids(chunk_ids)
+    rows = {
+        chunk_id: row
+        for source in graph_sources
+        for row in source
+        if (chunk_id := row.get("chunk_id"))
+    }
+    if rows:
+        missing = list(
+            dict.fromkeys(
+                chunk_id
+                for chunk in chunks
+                if (chunk_id := chunk.get("chunk_id")) and chunk_id not in rows
+            )
+        )
+        if missing:
+            rows.update(zip(missing, await text_chunks_db.get_by_ids(missing)))
+        chunk_data_list = [rows.get(chunk.get("chunk_id")) for chunk in chunks]
+    else:
+        chunk_ids = [c.get("chunk_id") for c in chunks]
+        chunk_data_list = await text_chunks_db.get_by_ids(chunk_ids)
 
     def _backfill() -> None:
         for chunk, data in zip(chunks, chunk_data_list):
@@ -7060,7 +7131,9 @@ async def _merge_all_chunks(
     if text_chunks_db and text_chunks_db.global_config.get(
         "enable_content_headings", False
     ):
-        await _attach_content_headings(merged_chunks, text_chunks_db)
+        await _attach_content_headings(
+            merged_chunks, text_chunks_db, entity_chunks, relation_chunks
+        )
 
     return merged_chunks
 
