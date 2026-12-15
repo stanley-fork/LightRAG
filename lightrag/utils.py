@@ -5,6 +5,7 @@ import sys
 
 import asyncio
 import contextvars
+import heapq
 import html
 import csv
 import inspect
@@ -6871,8 +6872,16 @@ def replace_araea_with_middle_dot(text: str) -> str:
 
 _OUTER_QUOTE_PAIRS = (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"), ("《", "》"))
 
+# The pairs the final pass removes: the ones above, then the guillemets « »
+# that Arabic, French, Russian and many other languages quote with. They are
+# left out of the first pass on purpose: a final pass is a function of the
+# previous result, so a new pair there can only merge names.
+_EXPOSED_OUTER_QUOTE_PAIRS = (*_OUTER_QUOTE_PAIRS, ("«", "»"))
 
-def _remove_outer_quote_pairs(text: str) -> str:
+
+def _remove_outer_quote_pairs(
+    text: str, pairs: tuple[tuple[str, str], ...] = _OUTER_QUOTE_PAIRS
+) -> str:
     """Remove each outer quote or book title pair, in this order, once.
 
     A pair goes only when the text between its marks holds neither mark. Only
@@ -6881,7 +6890,7 @@ def _remove_outer_quote_pairs(text: str) -> str:
     """
     if len(text) < 2:
         return text
-    for opening, closing in _OUTER_QUOTE_PAIRS:
+    for opening, closing in pairs:
         if text.startswith(opening) and text.endswith(closing):
             inner_content = text[1:-1]
             if opening not in inner_content and closing not in inner_content:
@@ -6909,6 +6918,12 @@ def remove_exposed_outer_quotes(text: str) -> str:
     lost them, and ``'"Hamlet"'`` kept its double quotes while
     ``"'Hamlet'"`` lost both pairs. One entity, two names.
 
+    It also removes the guillemets ``« »``, which the first run does not know:
+    an LLM keeps them in some chunks and drops them in others, so
+    ``«الأم»`` and ``الأم``, or ``« Le Monde »`` and ``Le Monde``, were two
+    names for one entity. Guillemets inside a name stay, as book title marks
+    do.
+
     This is the last quote rule of :func:`normalize_extracted_info`, which
     runs it itself on the final value, so it is a function of the previous
     result and can only merge names; only :func:`remove_arabic_tatweel`,
@@ -6918,12 +6933,21 @@ def remove_exposed_outer_quotes(text: str) -> str:
     quote passes: they remove marks too, and a pair removed before them splits
     names they used to merge.
 
-    A pair stays when nothing would be left without it (``""``, ``《》``), or
-    only what the numeric filters reject (``"12"``): the caller's empty-name
-    check has already run, and the result must still be a name.
+    A pair stays when nothing would be left without it (``""``, ``《》``,
+    ``«»``), or only what the numeric filters reject (``"12"``): the caller's
+    empty-name check has already run, and the result must still be a name.
     """
+    # The guillemets come in a second loop, on the first loop's result, so
+    # that adding them only merges: in one loop, ``"«»"`` would keep both
+    # pairs (removing them leaves nothing) while ``«»`` stays as it was.
+    text = _remove_exposed_pairs(text, _OUTER_QUOTE_PAIRS)
+    return _remove_exposed_pairs(text, _EXPOSED_OUTER_QUOTE_PAIRS)
+
+
+def _remove_exposed_pairs(text: str, pairs: tuple[tuple[str, str], ...]) -> str:
+    """Remove ``pairs`` at the edges until none is left (see the caller)."""
     while True:
-        unwrapped = _remove_outer_quote_pairs(text)
+        unwrapped = _remove_outer_quote_pairs(text, pairs)
         if unwrapped == text:
             return text
         # Only the edges a removed pair exposed are stripped: a capped key
@@ -8034,6 +8058,80 @@ def pick_by_weighted_polling(
     return selected_chunks
 
 
+# A 768-dimensional embedding decoded to a list of Python floats takes about
+# 24 KiB. Limit live vectors to one ~24 MiB batch at that dimension.
+_CHUNK_VECTOR_BATCH_SIZE = 1024
+
+
+async def _rank_chunk_vectors(
+    chunk_ids: list[str],
+    chunks_vdb: "BaseVectorStorage",
+    query_embedding: np.ndarray,
+    limit: int,
+) -> list[str]:
+    """Rank ordered, unique candidates without retaining all their vectors."""
+    # The worst candidate is at the root. At equal scores evict the later
+    # occurrence first, regardless of the order returned by the store.
+    winners: list[tuple[float, int]] = []
+    missing_count = 0
+    missing_sample: list[str] = []
+    for start in range(0, len(chunk_ids), _CHUNK_VECTOR_BATCH_SIZE):
+        # In-memory stores can complete a read without yielding to the loop.
+        await _cooperative_yield(start, every=_CHUNK_VECTOR_BATCH_SIZE)
+        batch = chunk_ids[start : start + _CHUNK_VECTOR_BATCH_SIZE]
+        vectors = await chunks_vdb.get_vectors_by_ids(batch)
+        for position, chunk_id in enumerate(batch, start):
+            if chunk_id not in vectors:
+                missing_count += 1
+                if len(missing_sample) < 5:
+                    missing_sample.append(chunk_id)
+                continue
+            if missing_count:
+                # Finish counting for the diagnostic, but any missing vector
+                # already means callers must fall back to WEIGHT.
+                continue
+
+            try:
+                # Convert list-backed vectors only once for dot and norm.
+                score = cosine_similarity(
+                    query_embedding, np.asarray(vectors[chunk_id])
+                )
+            except Exception as e:
+                logger.warning(
+                    f"Vector similarity chunk selection: failed to calculate similarity for chunk {chunk_id}: {e}"
+                )
+                continue
+            entry = (score, -position)
+            if len(winners) < limit:
+                heapq.heappush(winners, entry)
+            else:
+                heapq.heappushpop(winners, entry)
+
+        # Rebinding on the next iteration would keep two batches live.
+        del vectors
+
+    if missing_count == len(chunk_ids):
+        logger.warning(
+            "Vector similarity chunk selection: no vectors retrieved from chunks_vdb"
+        )
+        return []
+
+    if missing_count:
+        logger.warning(
+            "Vector similarity chunk selection: data inconsistency detected "
+            "(expected %s, retrieved %s, missing %s). Falling back to WEIGHT method. "
+            "Missing chunk IDs (sample): %s. "
+            "Vector/text storages may be out of sync; consider re-embedding or repairing.",
+            len(chunk_ids),
+            len(chunk_ids) - missing_count,
+            missing_count,
+            missing_sample,
+        )
+        return []
+
+    return [chunk_ids[-neg_index] for _, neg_index in sorted(winners, reverse=True)]
+
+
 async def pick_by_vector_similarity(
     query: str,
     text_chunks_storage: "BaseKVStorage",
@@ -8047,7 +8145,15 @@ async def pick_by_vector_similarity(
     Vector similarity-based text chunk selection algorithm.
 
     This algorithm selects text chunks based on cosine similarity between
-    the query embedding and text chunk embeddings.
+    the query embedding and text chunk embeddings. Read vectors in batches
+    and keep a single top-k across all batches, breaking ties by first
+    occurrence in the candidate list.
+
+    Accepted residue: the batched reads share no snapshot, so a vector
+    re-embedded between two reads can rank one batch on the old vector and
+    another on the new. This only reorders candidates of the same query and
+    heals on the next query. Once a vector is missing, the remaining batches
+    are still read so the inconsistency warning reports the full count.
 
     Args:
         query: User's original query string
@@ -8101,65 +8207,9 @@ async def pick_by_vector_similarity(
                 "Using pre-computed query embedding for vector similarity chunk selection"
             )
 
-        # Get chunk embeddings from vector database
-        chunk_vectors = await chunks_vdb.get_vectors_by_ids(all_chunk_ids)
-        logger.debug(
-            f"Vector similarity chunk selection: {len(chunk_vectors)} chunk vectors Retrieved"
+        selected_chunks = await _rank_chunk_vectors(
+            all_chunk_ids, chunks_vdb, np.asarray(query_embedding), num_of_chunks
         )
-
-        if not chunk_vectors:
-            logger.warning(
-                "Vector similarity chunk selection: no vectors retrieved from chunks_vdb"
-            )
-            return []
-
-        if len(chunk_vectors) != len(all_chunk_ids):
-            # A referenced chunk with no stored vector signals an inconsistency
-            # between the graph/text stores and the vector store. Keep the
-            # existing safety behavior: abort vector ranking so callers can fall
-            # back to the WEIGHT method, but make the mismatch easier to observe
-            # and repair by logging counts and a bounded sample of missing IDs.
-            expected = len(all_chunk_ids)
-            retrieved = len(chunk_vectors)
-            missing_ids = [
-                chunk_id for chunk_id in all_chunk_ids if chunk_id not in chunk_vectors
-            ]
-            sample = missing_ids[:5]
-            logger.warning(
-                "Vector similarity chunk selection: data inconsistency detected "
-                "(expected %s, retrieved %s, missing %s). Falling back to WEIGHT method. "
-                "Missing chunk IDs (sample): %s. "
-                "Vector/text storages may be out of sync; consider re-embedding or repairing.",
-                expected,
-                retrieved,
-                expected - retrieved,
-                sample,
-            )
-            return []
-
-        # Calculate cosine similarities
-        similarities = []
-        valid_vectors = 0
-        for chunk_id in all_chunk_ids:
-            if chunk_id in chunk_vectors:
-                chunk_embedding = chunk_vectors[chunk_id]
-                try:
-                    # Calculate cosine similarity
-                    similarity = cosine_similarity(query_embedding, chunk_embedding)
-                    similarities.append((chunk_id, similarity))
-                    valid_vectors += 1
-                except Exception as e:
-                    logger.warning(
-                        f"Vector similarity chunk selection: failed to calculate similarity for chunk {chunk_id}: {e}"
-                    )
-            else:
-                logger.warning(
-                    f"Vector similarity chunk selection:  no vector found for chunk {chunk_id}"
-                )
-
-        # Sort by similarity (highest first) and select top num_of_chunks
-        similarities.sort(key=lambda x: x[1], reverse=True)
-        selected_chunks = [chunk_id for chunk_id, _ in similarities[:num_of_chunks]]
 
         logger.debug(
             f"Vector similarity chunk selection: {len(selected_chunks)} chunks from {len(all_chunk_ids)} candidates"
@@ -8532,13 +8582,18 @@ async def process_chunks_unified(
 
     origin_count = len(unique_chunks)
     record_chunk_stage(diagnostics, "merged", unique_chunks)
+    # ``QueryParam.chunk_top_k=None`` means "use ``top_k``", as in
+    # ``_get_vector_context``. In the graph modes the merged list also holds the
+    # entity and relation chunks, so treating None as "no limit" here would let
+    # far more than ``top_k`` chunks reach the reranker and the prompt.
+    chunk_limit = query_param.chunk_top_k or query_param.top_k
 
     # 1. Apply reranking if enabled and query is provided
     reranked = False
     if query_param.enable_rerank and query and unique_chunks:
         if progress_callback:
             await progress_callback("reranking")
-        rerank_top_k = query_param.chunk_top_k or len(unique_chunks)
+        rerank_top_k = chunk_limit or len(unique_chunks)
         unique_chunks, reranked = await _rerank_documents(
             query=query,
             retrieved_docs=unique_chunks,
@@ -8581,10 +8636,10 @@ async def process_chunks_unified(
 
     record_chunk_stage(diagnostics, "after_rerank", unique_chunks)
 
-    # 3. Apply chunk_top_k limiting if specified
-    if query_param.chunk_top_k is not None and query_param.chunk_top_k > 0:
-        if len(unique_chunks) > query_param.chunk_top_k:
-            unique_chunks = unique_chunks[: query_param.chunk_top_k]
+    # 3. Apply the chunk_top_k limit (top_k when chunk_top_k is None)
+    if chunk_limit is not None and chunk_limit > 0:
+        if len(unique_chunks) > chunk_limit:
+            unique_chunks = unique_chunks[:chunk_limit]
         logger.debug(
             f"Kept chunk_top-k: {len(unique_chunks)} chunks (deduplicated original: {origin_count})"
         )
