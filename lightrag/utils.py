@@ -6397,29 +6397,41 @@ def remove_think_tags(text: str) -> str:
     return TruncatedResponse(cleaned) if was_truncated else cleaned
 
 
+def _is_unclosed_think(cleaned: str) -> bool:
+    """Return True when ``remove_think_tags`` output is an unclosed think block.
+
+    Case-sensitive, like ``remove_think_tags``. Only a LEADING ``<think>``
+    counts: a ``<think>`` after answer text leaves that answer to salvage.
+    """
+    stripped = cleaned.strip()
+    return stripped.startswith("<think>") and "</think>" not in stripped
+
+
 def _reject_empty_truncated_response(
     cleaned: str, *, raw_len: int, cache_type: str, chunk_id: str | None
 ) -> None:
-    """Fail a truncated response that think-tag removal left with nothing.
+    """Fail a truncated response that think-tag removal left empty or unclosed.
 
     The provider bindings each escalate their own empty + token-limit response,
-    but they cannot see this one: ``<think>reasoning</think>`` with no answer
-    after it is a NON-empty payload, so it passes every binding's check and
-    only becomes visibly empty here. This function is the shared throat that
-    every KG-building LLM call passes through, so the rule lands once for all
-    four providers.
+    but they cannot see this one: ``<think>reasoning</think>`` with no answer,
+    or an unclosed ``<think>reasoning`` cut off mid-trace, is a NON-empty
+    payload, so it passes every binding's check and only shows here. This
+    function is the shared throat that every KG-building LLM call passes
+    through, so the rule lands once for all four providers.
 
     Parse-stage callers (``cache_type="smartheading"``) already treat an empty
     answer as an error — ``_parse_llm_json`` raises ``TitleBlockLLMError`` on
     it — so this only replaces "answer carries no JSON object" with the actual
     cause and its remedy.
     """
-    if not is_truncated_response(cleaned) or cleaned.strip():
+    if not is_truncated_response(cleaned):
+        return
+    if cleaned.strip() and not _is_unclosed_think(cleaned):
         return
     diagnostics = format_response_diagnostics(
         chunk_id=chunk_id,
-        # Everything the model produced was reasoning, by construction: the
-        # payload was non-empty before think-tag removal and empty after.
+        # Everything the model produced was reasoning, by construction: what
+        # think-tag removal left is empty or an unclosed <think> block.
         reasoning_content_len=raw_len,
     )
     hint = empty_length_truncated_hint(
@@ -6446,8 +6458,7 @@ def is_reasoning_only_answer(response: Any) -> bool:
     if not isinstance(response, str) or not response.strip():
         return False
     cleaned = remove_think_tags(response)
-    unclosed_think = cleaned.startswith("<think>") and "</think>" not in cleaned
-    return not cleaned or unclosed_think
+    return not cleaned or _is_unclosed_think(cleaned)
 
 
 def reject_reasoning_only_answer(response: Any) -> None:
@@ -8382,7 +8393,7 @@ async def _rerank_documents(
             document_texts.append(content)
 
         # Custom rerank functions bypass generic_rerank_api's check, and the
-        # legacy-format slice below would treat a negative top_n as "drop N".
+        # slice below would treat a negative top_n as "drop N".
         if top_n is not None and top_n < 0:
             raise ValueError(f"top_n must be non-negative, got {top_n}")
 
@@ -8465,7 +8476,6 @@ async def _rerank_documents(
                 logger.info(
                     f"Successfully reranked: {len(reranked_docs)} chunks from {len(retrieved_docs)} original chunks"
                 )
-                return reranked_docs, True
             else:
                 # Legacy results carry document text directly, in rank order.
                 reranked_docs = [
@@ -8486,7 +8496,12 @@ async def _rerank_documents(
                         reranked_docs[pos] = {**source, **row}
 
                 logger.info(f"Using legacy rerank format: {len(reranked_docs)} chunks")
-                return (reranked_docs[:top_n] if top_n else reranked_docs), True
+
+            # A custom reranker may return every document despite top_n.
+            # Limit only after deduplication and sorting for indexed results.
+            if top_n is not None and len(reranked_docs) > top_n:
+                reranked_docs = reranked_docs[:top_n]
+            return reranked_docs, True
         else:
             logger.warning("Rerank returned empty results, using original chunks")
             return retrieved_docs, False
@@ -8602,8 +8617,7 @@ async def process_chunks_unified(
         if rerank_outcome is not None:
             rerank_outcome["applied"] = reranked
         if reranked:
-            # The reranker applies top_n=chunk_top_k itself, so its output
-            # already carries that cut; the score filter below comes after.
+            # _rerank_documents enforces top_n before the score filter below.
             record_chunk_stage(diagnostics, "after_rerank_top_n", unique_chunks)
 
     # 2. Filter by minimum rerank score after a successful rerank
