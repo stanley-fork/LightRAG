@@ -57,6 +57,8 @@ from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Iterable, TextIO
 from xml.sax.saxutils import escape, quoteattr
 
+from lightrag.tools._json_stdout import print_json
+
 FORMAT_NAME = "lightrag-graph"
 FORMAT_VERSION = 1
 DEFAULT_BATCH_SIZE = 500
@@ -469,9 +471,10 @@ class GraphmlWriter(_Writer):
                     extra = {**extra, "weight": value}
                     continue
                 value = repr(numeric)
-            parts.append(
-                f'<data key="{prefix}_{name}">{escape(self._text(self._cell(value)))}</data>'
-            )
+            # XML readers normalize literal CR and CRLF to LF. A character
+            # reference preserves the stored CR without changing literal text.
+            text = escape(self._text(self._cell(value)), {"\r": "&#13;"})
+            parts.append(f'<data key="{prefix}_{name}">{text}</data>')
         if extra:
             blob = self._json(extra)
             parts.append(
@@ -796,7 +799,7 @@ async def _async_main(args: argparse.Namespace) -> int:
         return 2
     finally:
         await storage.finalize()
-    print(json.dumps(report.as_dict(), ensure_ascii=False, indent=2))
+    print_json(report.as_dict(), indent=2)
     if not report.consistent:
         print(
             "warning: the graph changed during the export (see vanished_nodes / "
