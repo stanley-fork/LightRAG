@@ -658,6 +658,38 @@ def test_extract_text_pptx_counts_repeated_chart_titles_across_slides(monkeypatc
         extract_text(deck_bytes(3), "pptx")
 
 
+@pytest.mark.offline
+def test_extract_text_pptx_includes_speaker_notes_after_each_slide():
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[1])
+    slide.shapes.title.text = "Q3 results"
+    slide.placeholders[1].text = "Revenue up 12%"
+    # The soft break comes out as "\n", as in slide text.
+    slide.notes_slide.notes_text_frame.text = (
+        "Growth came from the Pune launch,\vnot from pricing."
+    )
+    # A slide without notes (and one with an empty notes slide) adds nothing.
+    bare = presentation.slides.add_slide(presentation.slide_layouts[6])
+    bare.shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = "No notes"
+    empty = presentation.slides.add_slide(presentation.slide_layouts[6])
+    empty.shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = "Empty notes"
+    empty.notes_slide.notes_text_frame.text = ""
+    # Notes whose text holds an equation sit in mc:AlternateContent, as a
+    # slide shape does; the chosen branch is read.
+    wrapped = presentation.slides.add_slide(presentation.slide_layouts[6])
+    wrapped.shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = "Wrapped notes"
+    wrapped.notes_slide.notes_text_frame.text = "Mass and energy"
+    wrap_alternate(wrapped.notes_slide.notes_placeholder.element, requires="a14")
+    file_bytes = BytesIO()
+    presentation.save(file_bytes)
+
+    assert extract_text(file_bytes.getvalue(), "pptx") == (
+        "Q3 results\nRevenue up 12%\n"
+        "Growth came from the Pune launch,\nnot from pricing.\n"
+        "No notes\nEmpty notes\nWrapped notes\nMass and energy\n"
+    )
+
+
 def _docx_bytes(document) -> bytes:
     file_bytes = BytesIO()
     document.save(file_bytes)
@@ -797,6 +829,10 @@ def _append_xml(document, xml: str) -> None:
     body.insert(len(body) - 1, parse_xml(xml))
 
 
+_M_DECL = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
+_MC_DECL = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+
+
 def _run(text: str) -> str:
     return f'<w:r><w:t xml:space="preserve">{text}</w:t></w:r>'
 
@@ -844,6 +880,31 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
         '<w:r><w:t>p</w:t><w:sym w:font="Symbol" w:char="F0A3"/>'
         '<w:t>0.05 and A</w:t><w:sym w:font="Symbol" w:char="F0B1"/><w:t>B</w:t></w:r>',
         '<w:r><w:t>done </w:t><w:sym w:font="Wingdings" w:char="F0FC"/></w:r>',
+        # An equation, inline or on its own line, is read as the LaTeX the
+        # native walkers write, without their tag.
+        _run("Energy ")
+        + f"<m:oMath {_M_DECL}><m:r><m:t>E=m</m:t></m:r><m:sSup><m:e><m:r>"
+        "<m:t>c</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>"
+        "</m:oMath>" + _run(" holds"),
+        # A control word is kept apart from the next run: by the converter's
+        # own trailing space, or by one added after a bare control word.
+        _run("a")
+        + f"<m:oMath {_M_DECL}><m:r><m:t>\u2264</m:t></m:r></m:oMath>"
+        + _run("b")
+        + f"<m:oMath {_M_DECL}><m:r><m:t>\u225c</m:t></m:r></m:oMath>"
+        + _run("c"),
+        # Display equations go one per line, and a blank one adds no line. One
+        # wrapped in mc:AlternateContent is read from the branch a reader
+        # shows. An equation is the converter's LaTeX alone: a Word run inside
+        # it (here a hyperlink) is not read a second time after it.
+        f"<m:oMathPara {_M_DECL} {_MC_DECL}><mc:AlternateContent>"
+        '<mc:Choice Requires="w14"><m:oMath><m:r><m:t>x=2</m:t></m:r></m:oMath>'
+        "</mc:Choice><mc:Fallback><m:oMath><m:r><m:t>FALLBACK</m:t></m:r>"
+        "</m:oMath></mc:Fallback></mc:AlternateContent>"
+        "<m:oMath/><m:oMath><m:r><m:t>x+</m:t></m:r>"
+        f'<w:hyperlink w:anchor="eq">{_run("9")}</w:hyperlink>'
+        "<m:r><m:t>=3</m:t></m:r></m:oMath>"
+        "</m:oMathPara>",
     ]
 
     def build(document):
@@ -853,6 +914,9 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
     assert extract_text(_built_docx_bytes(build), "docx") == (
         "Signed by Jane Doe\nDose: 20 mg\nUpdated 2024-05-01\nReutlingen"
         "\np\u22640.05 and A\u00b1B\ndone "
+        "\nEnergy E=m{c}^{2} holds"
+        "\na\\leq b\\triangleq c"
+        "\nx=2\nx+=3"
     )
 
 
@@ -893,13 +957,28 @@ def test_extract_text_docx_leaves_out_runs_that_are_not_the_paragraph_text():
         f"{_run('one')}"
         '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
         f"{_run(' tail')}"
+        # The same with a display equation as the nested result, wrapped in
+        # AlternateContent inside its m:oMathPara: the equation is hidden.
+        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        "<w:r><w:instrText> IF </w:instrText></w:r>"
+        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        "<w:r><w:instrText> REF a </w:instrText></w:r>"
+        '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        f'<m:oMathPara {_M_DECL}><mc:AlternateContent xmlns:mc="{mc}">'
+        '<mc:Choice Requires="w14"><m:oMath><m:r><m:t>x=2</m:t></m:r></m:oMath>'
+        "</mc:Choice></mc:AlternateContent></m:oMathPara>"
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+        '<w:r><w:instrText> = 1 "two" "none" </w:instrText></w:r>'
+        '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        f"{_run(' two')}"
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
     )
 
     def build(document):
         _append_xml(document, f"<w:p {_W_DECL}>{content}</w:p>")
 
     assert extract_text(_built_docx_bytes(build), "docx") == (
-        "NEW PLACE漢CHOICEone tail"
+        "NEW PLACE漢CHOICEone tail two"
     )
 
 
